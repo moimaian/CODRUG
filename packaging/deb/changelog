@@ -1,5 +1,18 @@
 codrug (1.2.0-1) unstable; urgency=low
 
+  * STEP 1: botão Cancelar na janela de progresso das consultas ao ChEMBL
+    (Explorar por alvo/célula/ensaio/molécula, Gerar dataset por
+    atividade, web scraping e a checagem do servidor) (CODRUG.py). Antes a
+    janela não tinha botão e, ao ser fechada, reabria. Cancelar (botão,
+    Esc ou o X) interrompe a requisição, não grava arquivo nem mostra
+    resultado e devolve a janela principal. As esperas entre páginas e o
+    web scraping param em até 0,2 s; uma chamada de rede já em curso
+    termina em segundo plano e é descartada.
+  * Windows: ícone do CODRUG na barra de tarefas (CODRUG.py). Sem ícone
+    de janela nem AppUserModelID, o pythonw.exe era agrupado como Python
+    e a barra não mostrava o ícone (só o atalho). Agora define o ID do
+    aplicativo e QApplication.setWindowIcon (MIDIA/CODRUG.ico; PNG no
+    Linux).
   * Windows: sem janelas de console piscando na inicialização (CODRUG.py).
     Aberto pelo atalho (pythonw.exe, sem console), cada nvidia-smi, java
     -version etc. da aba HOME abria e fechava uma janela; agora todo

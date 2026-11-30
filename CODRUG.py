@@ -2291,7 +2291,24 @@ def get_chembl_client(max_retries=5, backoff=(5, 10, 20, 40, 60)):
         f"Check the status page: https://chembl.github.io/status/"
     ) from last_exc
 
-def _chembl_total_count(resource_name, filter_kwargs, max_retries=5, backoff=(2, 5, 10, 20, 40)):
+class ChemblCancelled(Exception):
+    """Levantada quando o usuário clica em Cancelar na janela de progresso de uma consulta ao ChEMBL."""
+
+def _chembl_check_cancel(cancel_check):
+    if cancel_check is not None and cancel_check():
+        raise ChemblCancelled("The ChEMBL request was cancelled by the user.")
+
+def _chembl_sleep(seconds, cancel_check=None):
+    """time.sleep() que acorda a cada 0,2 s para atender ao cancelamento do usuário."""
+    end = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        _chembl_check_cancel(cancel_check)
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.2, remaining))
+
+def _chembl_total_count(resource_name, filter_kwargs, max_retries=5, backoff=(2, 5, 10, 20, 40), cancel_check=None):
     params = {k: v for k, v in (filter_kwargs or {}).items() if v not in (None, "")}
     params.update({"limit": 1, "offset": 0})
     query = urllib.parse.urlencode(params, doseq=True)
@@ -2299,6 +2316,7 @@ def _chembl_total_count(resource_name, filter_kwargs, max_retries=5, backoff=(2,
 
     last_exc = None
     for attempt in range(max_retries):
+        _chembl_check_cancel(cancel_check)
         try:
             with urllib.request.urlopen(url, timeout=30) as response:
                 payload = json.load(response)
@@ -2312,7 +2330,7 @@ def _chembl_total_count(resource_name, filter_kwargs, max_retries=5, backoff=(2,
             wait = backoff[min(attempt, len(backoff) - 1)]
             if attempt == max_retries - 1:
                 break
-            time.sleep(wait)
+            _chembl_sleep(wait, cancel_check)
 
     raise RuntimeError(
         "Could not confirm how many records the ChEMBL portal should return for this query. "
@@ -2344,6 +2362,7 @@ def fetch_chembl_paginated(
     empty_page_backoff=(10, 20, 40, 60, 120),
     on_empty_page=None,
     stop_waiting_check=None,
+    cancel_check=None,
 ):
     # Nota: o ajuste que corrige o bug de paginação do chembl_webresource_client (limite
     # interno fixo de 20 registros por página, ignorando page_size) precisa ser feito ANTES do
@@ -2357,6 +2376,7 @@ def fetch_chembl_paginated(
             filter_kwargs,
             max_retries=max_retries,
             backoff=backoff,
+            cancel_check=cancel_check,
         )
         if expected_total == 0:
             return []
@@ -2369,6 +2389,7 @@ def fetch_chembl_paginated(
     while True:
         page = None
         for attempt in range(max_retries):
+            _chembl_check_cancel(cancel_check)
             try:
                 page = list(
                     resource.filter(**filter_kwargs)
@@ -2384,7 +2405,7 @@ def fetch_chembl_paginated(
                         f"Last completed block: {len(all_records)} of {expected_total if expected_total is not None else '?'} records. "
                         "No partial dataset was saved. Please try again later."
                     ) from exc
-                time.sleep(wait)
+                _chembl_sleep(wait, cancel_check)
 
         if not page:
             if expected_total is not None and len(all_records) < expected_total:
@@ -2398,7 +2419,7 @@ def fetch_chembl_paginated(
                 if stop_waiting_check is not None and stop_waiting_check():
                     raise ChemblPartialDownload(all_records, expected_total, offset)
 
-                time.sleep(wait)
+                _chembl_sleep(wait, cancel_check)
                 continue
             break
 
@@ -2625,7 +2646,7 @@ def build_chembl_activity_lucene_query(target_type=None, target_organism=None,
     return " AND ".join(clauses)
 
 
-def scrape_chembl_activity_csv(lucene_query, poll_interval=30, max_wait_seconds=1800, on_progress=None):
+def scrape_chembl_activity_csv(lucene_query, poll_interval=30, max_wait_seconds=1800, on_progress=None, cancel_check=None):
     """
     Baixa os dados de activity do ChEMBL reproduzindo o mecanismo de 'delayed jobs' que o
     botão CSV do portal usa (submit -> poll status -> download .zip -> extrai o .csv).
@@ -2671,6 +2692,7 @@ def scrape_chembl_activity_csv(lucene_query, poll_interval=30, max_wait_seconds=
     status_url = f"https://www.ebi.ac.uk/chembl/interface_api/delayed_jobs/status/{job_id}"
     elapsed = 0
     while True:
+        _chembl_check_cancel(cancel_check)
         try:
             with urllib.request.urlopen(status_url, timeout=30) as resp:
                 status_payload = json.load(resp)
@@ -2706,9 +2728,10 @@ def scrape_chembl_activity_csv(lucene_query, poll_interval=30, max_wait_seconds=
                 f"The ChEMBL export job did not finish after waiting {max_wait_seconds} seconds. "
                 "Please try again later."
             )
-        time.sleep(poll_interval)
+        _chembl_sleep(poll_interval, cancel_check)
         elapsed += poll_interval
 
+    _chembl_check_cancel(cancel_check)
     try:
         with urllib.request.urlopen(file_url, timeout=120) as resp:
             zip_bytes = resp.read()
@@ -3042,11 +3065,12 @@ class ChemblScrapeWorker(QThread): # type: ignore
     error_signal = pyqtSignal(str) # type: ignore
     progress_signal = pyqtSignal(int, str) # type: ignore
 
-    def __init__(self, lucene_query, file_path=None, poll_interval=30, parent=None):
+    def __init__(self, lucene_query, file_path=None, poll_interval=30, parent=None, cancel_check=None):
         super().__init__(parent)
         self.lucene_query = lucene_query
         self.file_path = file_path
         self.poll_interval = poll_interval
+        self.cancel_check = cancel_check
 
     def run(self):
         try:
@@ -3054,6 +3078,7 @@ class ChemblScrapeWorker(QThread): # type: ignore
                 self.lucene_query,
                 poll_interval=self.poll_interval,
                 on_progress=lambda percent, status: self.progress_signal.emit(percent, status or ""),
+                cancel_check=self.cancel_check,
             )
             if self.file_path:
                 df.to_csv(self.file_path, index=False)
@@ -3069,6 +3094,46 @@ class ChemblStatusWorker(QThread): # type: ignore
 
     def run(self):
         self.status_checked.emit(check_chembl_status())
+
+
+class ChemblProgressDialog(QProgressDialog):
+    """Janela de progresso das consultas ao ChEMBL, com botão Cancelar centralizado.
+
+    'cancel_requested' é emitido UMA vez quando o usuário cancela (botão, tecla Esc ou o X da
+    janela). Fechar a janela pelo código (close() chamado pelo CODRUG ao fim da consulta) não emite."""
+    cancel_requested = pyqtSignal()
+
+    def __init__(self, label, cancel_text, minimum, maximum, parent=None):
+        super().__init__(label, cancel_text, minimum, maximum, parent)
+        self._silent = False
+        self.canceled.connect(self._on_user_cancel)
+
+    def _on_user_cancel(self):
+        if self._silent:
+            return
+        self._silent = True
+        self.cancel_requested.emit()
+
+    def _center_cancel_button(self):
+        btn = self.findChild(QPushButton)
+        if btn is not None:
+            btn.move(max(0, (self.width() - btn.width()) // 2), btn.y())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)   # o QProgressDialog posiciona o botão à sua maneira...
+        self._center_cancel_button()  # ...e aqui ele é centralizado
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._center_cancel_button()
+
+    def reject(self):
+        self._on_user_cancel()
+        super().reject()
+
+    def close(self):
+        self._silent = True
+        return super().close()
 
 class FeatureSelectionWorker(QThread): # type: ignore
     """
@@ -4785,6 +4850,61 @@ class MainWindow(QMainWindow):
         self._chembl_wait_prompt = None
         self._chembl_progress_dialog = None
         self._chembl_progress_timer = None
+        self._chembl_cancel_event = threading.Event()
+        self._chembl_run_workers = []
+        self._chembl_orphan_workers = []
+
+    # ── Cancelamento das consultas ao ChEMBL (botão Cancelar da janela de progresso) ──
+    def _begin_chembl_run(self):
+        """Inicia uma consulta ao ChEMBL: cria o evento de cancelamento DESTA consulta (as threads
+        antigas, já canceladas, continuam vendo o evento delas e não interferem na nova)."""
+        self._chembl_cancel_event = threading.Event()
+        self._chembl_run_workers = []
+        return self._chembl_cancel_event
+
+    def _chembl_track_worker(self, worker):
+        self._chembl_run_workers.append(worker)
+        return worker
+
+    def _make_chembl_progress(self, label, minimum=0, maximum=100, modality=None):
+        """Janela de progresso das consultas ao ChEMBL, com botão Cancelar centralizado."""
+        dlg = ChemblProgressDialog(label, i18n.t("btn_cancel", self._idioma), minimum, maximum, self)
+        dlg.setWindowTitle(i18n.t("msg_wait", self._idioma))
+        dlg.setWindowModality(Qt.ApplicationModal if modality is None else modality)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.setValue(0)
+        dlg.cancel_requested.connect(self._cancel_chembl_run)
+        return dlg
+
+    def _cancel_chembl_run(self):
+        """O usuário cancelou: a requisição em andamento deixa de importar. As threads (que podem
+        estar bloqueadas numa chamada de rede) são desligadas da interface — seus sinais são
+        desconectados e o resultado, descartado — e terminam sozinhas em segundo plano; as esperas
+        entre páginas/tentativas e o web scraping percebem o cancelamento em até 0,2 s e param antes
+        de gravar qualquer arquivo. A janela principal volta a ficar livre."""
+        event = getattr(self, "_chembl_cancel_event", None)
+        if event is not None:
+            event.set()
+        for worker in list(getattr(self, "_chembl_run_workers", [])):
+            for sig_name in ("result_signal", "error_signal", "empty_page_signal",
+                             "progress_signal", "status_checked"):
+                sig = getattr(worker, sig_name, None)
+                if sig is None:
+                    continue
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
+            if worker.isRunning():
+                self._chembl_orphan_workers.append(worker)
+                worker.finished.connect(
+                    lambda w=worker: self._chembl_orphan_workers.remove(w)
+                    if w in self._chembl_orphan_workers else None)
+        self._chembl_run_workers = []
+        self._chembl_status_worker = None
+        self._reset_chembl_wait_state()
 
     def _reset_chembl_wait_state(self):
         self._chembl_wait_stop_requested = False
@@ -4834,20 +4954,11 @@ class MainWindow(QMainWindow):
     def _show_compact_chembl_wait_progress(self, wait_seconds):
         self._pause_chembl_progress()
 
-        progress = QProgressDialog(
+        progress = self._make_chembl_progress(
             f"Waiting for the ChEMBL portal response... Next retry in about {wait_seconds} seconds.",
-            None,
-            0,
-            0,
-            self,
+            0, 0, Qt.NonModal,
         )
         progress.setWindowTitle("Waiting for ChEMBL")
-        progress.setWindowModality(Qt.NonModal)
-        progress.setCancelButton(None)
-        progress.setMinimumDuration(0)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.setValue(0)
         progress.show()
         QApplication.processEvents()
         self._chembl_progress_dialog = progress
@@ -5743,22 +5854,20 @@ class MainWindow(QMainWindow):
 
     def ensure_chembl_available(self):
         status_result = {"available": False}
-        progress = QProgressDialog(i18n.t("msg_checking_chembl", self._idioma), None, 0, 0, self)
-        progress.setWindowTitle(i18n.t("msg_wait", self._idioma))
-        progress.setWindowModality(Qt.ApplicationModal)
-        progress.setMinimumDuration(0)
-        progress.setCancelButton(None)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.setValue(0)
+        cancel_event = self._begin_chembl_run()
+        progress = self._make_chembl_progress(i18n.t("msg_checking_chembl", self._idioma), 0, 0)
 
         worker = ChemblStatusWorker(self)
+        self._chembl_track_worker(worker)
         worker.status_checked.connect(lambda is_available: status_result.__setitem__("available", is_available))
         worker.finished.connect(progress.close)
 
         self._chembl_status_worker = worker
         worker.start()
         progress.exec_()
+        if cancel_event.is_set():
+            # Cancelado pelo usuário: volta à janela principal sem aviso de "indisponível".
+            return False
         worker.wait()
         self._chembl_status_worker = None
 
@@ -7493,14 +7602,8 @@ class MainWindow(QMainWindow):
                 except Exception as e:
                     self.error_signal.emit(str(e))
 
-        progress = QProgressDialog("Searching for data in ChEMBL...", None, 0, 100, self)
-        progress.setWindowTitle(i18n.t("msg_wait", self._idioma))
-        progress.setWindowModality(Qt.ApplicationModal)
-        progress.setMinimumDuration(0)
-        progress.setCancelButton(None)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.setValue(0)
+        cancel_event = self._begin_chembl_run()
+        progress = self._make_chembl_progress("Searching for data in ChEMBL...", 0, 100)
         progress.show()
         QApplication.processEvents()
 
@@ -7516,6 +7619,7 @@ class MainWindow(QMainWindow):
         timer = QTimer(progress)
         timer.timeout.connect(animate_progress)
         timer.start(100)  # animação mais fluida
+        self._set_chembl_progress_state(progress, timer)
 
         def on_result(df):
             timer.stop()
@@ -7527,7 +7631,7 @@ class MainWindow(QMainWindow):
             progress.close()
             QMessageBox.information(self, i18n.t("msg_title_result", self._idioma), msg)
 
-        self.target_worker = TargetWorker(organism_name)
+        self.target_worker = self._chembl_track_worker(TargetWorker(organism_name))
         self.target_worker.result_signal.connect(on_result)
         self.target_worker.error_signal.connect(on_error)
         self.target_worker.start()
@@ -7595,6 +7699,7 @@ class MainWindow(QMainWindow):
                             empty_page_backoff=empty_page_backoff,
                             on_empty_page=lambda offset, downloaded, expected_total, wait: self.empty_page_signal.emit(offset, downloaded, expected_total, wait),
                             stop_waiting_check=lambda: bool(getattr(self.parent(), "_chembl_wait_stop_requested", False)),
+                            cancel_check=cancel_event.is_set,
                         )
                     except ChemblPartialDownload as partial:
                         all_records = partial.records
@@ -7619,18 +7724,14 @@ class MainWindow(QMainWindow):
 
         # ── Diálogo único: cobre "Checking status" e "Searching for data" sem nunca
         #    fechar entre as duas fases — apenas o texto/intervalo é atualizado ──
-        progress = QProgressDialog(i18n.t("msg_checking_chembl", self._idioma), None, 0, 0, self)
-        progress.setWindowTitle(i18n.t("msg_wait", self._idioma))
-        progress.setWindowModality(Qt.ApplicationModal)
-        progress.setMinimumDuration(0)
-        progress.setCancelButton(None)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.setValue(0)
+        cancel_event = self._begin_chembl_run()
+        progress = self._make_chembl_progress(i18n.t("msg_checking_chembl", self._idioma), 0, 0)
+        self._set_chembl_progress_state(progress, None)
         progress.show()
         QApplication.processEvents()
 
         status_worker = ChemblStatusWorker(self)
+        self._chembl_track_worker(status_worker)
         self._chembl_status_worker = status_worker
 
         def on_status_checked(is_available):
@@ -7682,10 +7783,11 @@ class MainWindow(QMainWindow):
                     progress.setLabelText(f"Web scraping ChEMBL... {status or 'RUNNING'} ({percent}%)")
                     progress.setValue(max(0, min(100, percent)))
 
-                self.activity_worker = ChemblScrapeWorker(
+                self.activity_worker = self._chembl_track_worker(ChemblScrapeWorker(
                     lucene_query, file_path=file_path,
                     poll_interval=self._get_chembl_request_time_seconds(), parent=self,
-                )
+                    cancel_check=cancel_event.is_set,
+                ))
                 self.activity_worker.result_signal.connect(on_result)
                 self.activity_worker.error_signal.connect(on_error)
                 self.activity_worker.progress_signal.connect(on_scrape_progress)
@@ -7708,7 +7810,7 @@ class MainWindow(QMainWindow):
             timer.start(100)  # animação mais fluida
             self._set_chembl_progress_state(progress, timer)
 
-            self.activity_worker = ActivityWorker(target_chembl_id, self)
+            self.activity_worker = self._chembl_track_worker(ActivityWorker(target_chembl_id, self))
             self.activity_worker.result_signal.connect(on_result)
             self.activity_worker.error_signal.connect(on_error)
             self.activity_worker.empty_page_signal.connect(self._show_chembl_wait_prompt)
@@ -7764,14 +7866,8 @@ class MainWindow(QMainWindow):
                 except Exception as e:
                     self.error_signal.emit(str(e))
 
-        progress = QProgressDialog("Searching for data in ChEMBL...", None, 0, 100, self)
-        progress.setWindowTitle(i18n.t("msg_wait", self._idioma))
-        progress.setWindowModality(Qt.ApplicationModal)
-        progress.setMinimumDuration(0)
-        progress.setCancelButton(None)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.setValue(0)
+        cancel_event = self._begin_chembl_run()
+        progress = self._make_chembl_progress("Searching for data in ChEMBL...", 0, 100)
         progress.show()
         QApplication.processEvents()
 
@@ -7787,6 +7883,7 @@ class MainWindow(QMainWindow):
         timer = QTimer(progress)
         timer.timeout.connect(animate_progress)
         timer.start(100)  # animação mais fluida
+        self._set_chembl_progress_state(progress, timer)
 
         def on_result(df):
             timer.stop()
@@ -7798,7 +7895,7 @@ class MainWindow(QMainWindow):
             progress.close()
             QMessageBox.information(self, i18n.t("msg_title_result", self._idioma), msg)
 
-        self.cell_worker = CellWorker(organism_name)
+        self.cell_worker = self._chembl_track_worker(CellWorker(organism_name))
         self.cell_worker.result_signal.connect(on_result)
         self.cell_worker.error_signal.connect(on_error)
         self.cell_worker.start()
@@ -7877,6 +7974,7 @@ class MainWindow(QMainWindow):
                             empty_page_backoff=empty_page_backoff,
                             on_empty_page=lambda offset, downloaded, expected_total, wait: self.empty_page_signal.emit(offset, downloaded, expected_total, wait),
                             stop_waiting_check=lambda: bool(getattr(self.parent(), "_chembl_wait_stop_requested", False)),
+                            cancel_check=cancel_event.is_set,
                         )
                     except ChemblPartialDownload as partial:
                         all_records = partial.records
@@ -7903,14 +8001,8 @@ class MainWindow(QMainWindow):
         #    ANTES de criar os novos, para não fechar por engano o diálogo desta execução ──
         self._reset_chembl_wait_state()
 
-        progress = QProgressDialog("Searching for data in ChEMBL...", None, 0, 100, self)
-        progress.setWindowTitle(i18n.t("msg_wait", self._idioma))
-        progress.setWindowModality(Qt.ApplicationModal)
-        progress.setMinimumDuration(0)
-        progress.setCancelButton(None)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.setValue(0)
+        cancel_event = self._begin_chembl_run()
+        progress = self._make_chembl_progress("Searching for data in ChEMBL...", 0, 100)
         progress.show()
         QApplication.processEvents()
 
@@ -7940,7 +8032,7 @@ class MainWindow(QMainWindow):
             self._reset_chembl_wait_state()
             QMessageBox.information(self, i18n.t("msg_title_result", self._idioma), msg)
 
-        self.assay_worker = AssayWorker(target_chembl_id, self)
+        self.assay_worker = self._chembl_track_worker(AssayWorker(target_chembl_id, self))
         self.assay_worker.result_signal.connect(on_result)
         self.assay_worker.error_signal.connect(on_error)
         self.assay_worker.empty_page_signal.connect(self._show_chembl_wait_prompt)
@@ -8180,6 +8272,7 @@ class MainWindow(QMainWindow):
                             empty_page_backoff=empty_page_backoff,
                             on_empty_page=lambda offset, downloaded, expected_total, wait: self.empty_page_signal.emit(offset, downloaded, expected_total, wait),
                             stop_waiting_check=lambda: bool(getattr(self.parent(), "_chembl_wait_stop_requested", False)),
+                            cancel_check=cancel_event.is_set,
                         )
                     except ChemblPartialDownload as partial:
                         all_records = partial.records
@@ -8224,18 +8317,14 @@ class MainWindow(QMainWindow):
 
         # ── Diálogo único: cobre "Checking status" e "Searching for data" sem nunca
         #    fechar entre as duas fases — apenas o texto/intervalo é atualizado ──
-        progress = QProgressDialog(i18n.t("msg_checking_chembl", self._idioma), None, 0, 0, self)
-        progress.setWindowTitle(i18n.t("msg_wait", self._idioma))
-        progress.setWindowModality(Qt.ApplicationModal)
-        progress.setMinimumDuration(0)
-        progress.setCancelButton(None)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.setValue(0)
+        cancel_event = self._begin_chembl_run()
+        progress = self._make_chembl_progress(i18n.t("msg_checking_chembl", self._idioma), 0, 0)
+        self._set_chembl_progress_state(progress, None)
         progress.show()
         QApplication.processEvents()
 
         status_worker = ChemblStatusWorker(self)
+        self._chembl_track_worker(status_worker)
         self._chembl_status_worker = status_worker
 
         def on_status_checked(is_available):
@@ -8312,11 +8401,11 @@ class MainWindow(QMainWindow):
                 self._reset_chembl_wait_state()
                 QMessageBox.information(self, i18n.t("msg_title_result", self._idioma), msg)
 
-            self.molecule_worker = MoleculeWorker(
+            self.molecule_worker = self._chembl_track_worker(MoleculeWorker(
                 molecule_chembl_id, canonical_smiles,
                 activity_chembl_id, target_organism,
                 target_pref_name, target_chembl_id, self
-            )
+            ))
             self.molecule_worker.result_signal.connect(on_result)
             self.molecule_worker.error_signal.connect(on_error)
             self.molecule_worker.empty_page_signal.connect(self._show_chembl_wait_prompt)
@@ -29741,6 +29830,20 @@ class MainWindow(QMainWindow):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     dp_dir = os.path.abspath(os.path.dirname(__file__))
+
+    # Ícone da aplicação (barra de tarefas/janelas). No Windows, sem um AppUserModelID próprio o
+    # processo pythonw.exe é agrupado como "Python" e a barra de tarefas não mostra o ícone do CODRUG.
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("CODRUG.QSAR.App")
+        except Exception:
+            pass
+    for _icon_name in (("CODRUG.ico", "CODRUG.png") if sys.platform.startswith("win") else ("CODRUG.png",)):
+        _icon_file = os.path.join(dp_dir, "MIDIA", _icon_name)
+        if os.path.exists(_icon_file):
+            app.setWindowIcon(QIcon(_icon_file))
+            break
 
     splash = SplashScreen(dp_dir)
     splash.show()

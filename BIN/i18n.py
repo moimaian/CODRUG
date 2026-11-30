@@ -233,6 +233,7 @@ _TEXTOS = {
 
     # ---------------------------------------------------------------- Shared / general dialogs
     "msg_wait": {"en": "Wait", "pt": "Aguarde"},
+    "btn_cancel": {"en": "Cancel", "pt": "Cancelar"},
     "msg_processing": {
         "en": "It's being processed... Please wait for it to finish!",
         "pt": "Processando... Aguarde até que termine!",
